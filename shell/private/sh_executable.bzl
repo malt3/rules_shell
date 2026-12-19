@@ -57,9 +57,6 @@ def _to_rlocation_path(ctx, file):
     else:
         return ctx.workspace_name + "/" + file.short_path
 
-# A memory optimization for an empty provider
-_SHARED_PROVIDER = ShBinaryInfo()
-
 def _sh_executable_impl(ctx):
     if len(ctx.files.srcs) != 1:
         fail("you must specify exactly one file in 'srcs'", attr = "srcs")
@@ -138,7 +135,7 @@ def _sh_executable_impl(ctx):
         default_info,
         instrumented_files_info,
         run_environment_info,
-        _SHARED_PROVIDER,
+        ShBinaryInfo(_shell_runfiles_owner = ctx.label),
     ]
 
 _WINDOWS_EXECUTABLE_EXTENSIONS = [
@@ -205,6 +202,8 @@ def make_sh_executable_rule(doc, extra_attrs = {}, **kwargs):
         _sh_executable_impl,
         doc = doc,
         attrs = {
+            "_aspect_rule_hints": attr.label_list(default = ["//shell/private/runfiles_groups:executable"]),
+            "_runfiles_group_attrs": attr.string_list(default = ["deps", "data", "_runfiles_dep"]),
             "data": attr.label_list(
                 doc = """
 Files needed by this rule at runtime. May list file or rule targets. Generally allows any target.
