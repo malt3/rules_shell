@@ -57,9 +57,6 @@ def _to_rlocation_path(ctx, file):
     else:
         return ctx.workspace_name + "/" + file.short_path
 
-# A memory optimization for an empty provider
-_SHARED_PROVIDER = ShBinaryInfo()
-
 def _sh_executable_impl(ctx):
     if len(ctx.files.srcs) != 1:
         fail("you must specify exactly one file in 'srcs'", attr = "srcs")
@@ -134,11 +131,20 @@ def _sh_executable_impl(ctx):
         inherited_environment = ctx.attr.env_inherit,
     )
 
+    # An opaque filegroup can expose the script under a different label.
+    # Keep only its label and only when no other payload would move with it.
+    script_alias = None
+    if len(ctx.attr.srcs) == 1 and ctx.attr.srcs[0].label != src.owner:
+        source = ctx.attr.srcs[0]
+        runtime = source[DefaultInfo].default_runfiles
+        if not runtime or not (runtime.files or runtime.symlinks or runtime.root_symlinks or runtime.empty_filenames):
+            script_alias = source.label
+
     return [
         default_info,
         instrumented_files_info,
         run_environment_info,
-        _SHARED_PROVIDER,
+        ShBinaryInfo(_shell_runfiles_owner = ctx.label, _shell_script_alias = script_alias),
     ]
 
 _WINDOWS_EXECUTABLE_EXTENSIONS = [
@@ -205,6 +211,8 @@ def make_sh_executable_rule(doc, extra_attrs = {}, **kwargs):
         _sh_executable_impl,
         doc = doc,
         attrs = {
+            "_aspect_rule_hints": attr.label_list(default = ["//shell/private/runfiles_groups:executable"]),
+            "_runfiles_group_attrs": attr.string_list(default = ["srcs", "deps", "data", "_runfiles_dep"]),
             "data": attr.label_list(
                 doc = """
 Files needed by this rule at runtime. May list file or rule targets. Generally allows any target.
