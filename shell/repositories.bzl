@@ -25,6 +25,13 @@ def rules_shell_dependencies():
     """Instantiates repositories required by rules_shell."""
     maybe(
         http_archive,
+        name = "rules_runfiles_group",
+        integrity = "sha256-PAq+O5IxBpRRH0qJeJpkdQSYWFmiPRq4XgVWWhYuaXM=",
+        strip_prefix = "rules_runfiles_group-1.0.0-rc.3",
+        urls = ["https://github.com/bazel-contrib/rules_runfiles_group/releases/download/v1.0.0-rc.3/rules_runfiles_group-v1.0.0-rc.3.tar.gz"],
+    )
+    maybe(
+        http_archive,
         name = "bazel_skylib",
         sha256 = "bc283cdfcd526a52c3201279cda4bc298652efa898b10b4db0837dc51652756f",
         urls = [

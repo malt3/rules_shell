@@ -1,0 +1,256 @@
+"""Opt-in packaging descriptions for the Starlark shell rules."""
+
+load("@rules_runfiles_group//runfiles_group:describe.bzl", "describe")
+load("//shell/private:providers.bzl", "ShBinaryInfo", "ShInfo")
+
+def _is_shell(dep):
+    # A wrapper can return our provider unchanged with different DefaultInfo.
+    # Only its original owner guarantees that all outputs are in both runfiles.
+    for provider_type in [ShInfo, ShBinaryInfo]:
+        if provider_type in dep and getattr(dep[provider_type], "_shell_runfiles_owner", None) == dep.label:
+            return True
+    return False
+
+def _is_file(dep, info):
+    # Bazel gives both source and generated file targets a singleton
+    # FilesToRunProvider. A rule's executable must be created by that rule.
+    executable = info.files_to_run.executable
+    return executable and (executable.is_source or executable.owner != dep.label)
+
+def _output_delta(dep, data):
+    # Shell rules already install all their outputs. Avoid walking their
+    # transitive runfiles on every library edge.
+    info = dep[DefaultInfo]
+    files = info.files
+    if not files or _is_file(dep, info) or _is_shell(dep):
+        return None
+    rf = info.data_runfiles if data else info.default_runfiles
+    if not rf or not rf.files:
+        return files
+    if files == rf.files:
+        return None
+    outputs = files.to_list()
+    if outputs == [info.files_to_run.executable] and info.default_runfiles == rf:
+        # Bazel includes the executable in its default runfiles.
+        return None
+    missing = {f: True for f in outputs}
+    for f in rf.files.to_list():
+        missing.pop(f, None)
+        if not missing:
+            return None
+    return depset(missing.keys())
+
+def _extra_outputs(deps, data = False, group = None):
+    # Forward the dependency's runtime groups and claim just the outputs the
+    # shell rule adds on this edge, such as a foreign executable's sidecars.
+    entries = []
+    for dep in deps:
+        files = _output_delta(dep, data)
+        if files:
+            entries.append(describe.entry(name = group(dep.label) if group else dep.label, content = files))
+    return entries
+
+def _runfiles(dep, data):
+    info = dep[DefaultInfo]
+
+    # A file contributes on both flag settings. Materialize it on the edge
+    # so a nested launcher can still identify the original script contributor.
+    if _is_file(dep, info):
+        return describe.entry(name = dep.label, content = info.files)
+    rf = info.data_runfiles if data else info.default_runfiles
+    if not rf or not (rf.files or rf.symlinks or rf.root_symlinks or rf.empty_filenames):
+        return None
+    return describe.entry(name = dep.label, content = rf)
+
+def _default_runfiles(_ctx, dep):
+    return _runfiles(dep, data = False)
+
+def _data_runfiles(_ctx, dep):
+    return _runfiles(dep, data = True)
+
+def _links(links):
+    # Ignore traversal order between distinct destinations, but preserve the
+    # order of competing claims on any one path.
+    by_path = {}
+    for link in links.to_list():
+        targets = by_path.setdefault(link.path, [])
+        if not targets or targets[-1] != link.target_file:
+            targets.append(link.target_file)
+    return by_path
+
+def _same_set(a, b):
+    return a == b or {f: True for f in a.to_list()} == {f: True for f in b.to_list()}
+
+def _described_data(ctx, dep):
+    info = dep[DefaultInfo]
+    data = info.data_runfiles
+    default = info.default_runfiles
+    if data == default:
+        return "forward"
+
+    # Legacy rules may construct equivalent data and default trees separately.
+    # A genuinely different view must be projected, including its aliases.
+    if data and default and (
+        _links(data.symlinks) == _links(default.symlinks) and
+        _links(data.root_symlinks) == _links(default.root_symlinks) and
+        _same_set(data.empty_filenames, default.empty_filenames) and
+        _same_set(data.files, default.files)
+    ):
+        return "forward"
+    return _data_runfiles(ctx, dep)
+
+def _generated_path(f):
+    if f.is_source:
+        return None
+
+    # A declared output path need not be a legal Label.
+    path = f.short_path.removeprefix("../" + f.owner.repo_name + "/")
+    return (f.owner.repo_name, f.owner.package, path.removeprefix(f.owner.package + "/"))
+
+def _is_generated_label(label, path):
+    return path and type(label) == "Label" and (label.repo_name, label.package, label.name) == path
+
+def _only_generated_script(info, script):
+    default = info.default_runfiles
+    data = info.data_runfiles
+    return (
+        not (default and (default.files or default.symlinks or default.root_symlinks or default.empty_filenames)) and
+        data and not (data.symlinks or data.root_symlinks or data.empty_filenames) and
+        info.files.to_list() == [script] and
+        data.files.to_list() == [script]
+    )
+
+def _shared_scripts(data, srcs = []):
+    # Two direct launchers can claim the same script. Choose one owner
+    # independently of edge order using their small output sets.
+    if len(data) + len(srcs) < 2:
+        return None
+    deps = data + srcs
+    launchers = {}
+    for dep in deps:
+        if ShBinaryInfo in dep and getattr(dep[ShBinaryInfo], "_shell_runfiles_owner", None) == dep.label:
+            for f in dep[DefaultInfo].files.to_list():
+                if f.owner != dep.label:
+                    launchers.setdefault(f, []).append(dep.label)
+    if not launchers:
+        return None
+
+    # A direct file edge can repeat a script too. Never move a wrapper's
+    # entire runfiles or a foreign group's other contributions by name alone.
+    owners = {f: min(labels) for f, labels in launchers.items()}
+    for dep in deps:
+        info = dep[DefaultInfo]
+        f = info.files_to_run.executable
+        if f in launchers and _is_file(dep, info):
+            launchers[f].append(dep.label)
+
+    # A genrule can expose its output on a data edge under the generating
+    # rule's label. Check only actual script generators, and never redirect
+    # a generator that also supplies other outputs or runtime content.
+    generated = {f.owner: f for f in launchers if not f.is_source}
+    for dep in data:
+        if dep.label in generated:
+            script = generated[dep.label]
+            if _only_generated_script(dep[DefaultInfo], script):
+                launchers[script].append(dep.label)
+
+    redirect = {}
+    for f, labels in launchers.items():
+        for label in labels:
+            if label != owners[f]:
+                redirect[label] = (owners[f], f.owner, _generated_path(f))
+
+    def _regroup(partial, _owner):
+        if partial.name in redirect:
+            owner, source, path = redirect[partial.name]
+            if partial.contributor == source or _is_generated_label(partial.contributor, path):
+                return {"name": owner}
+        return None
+
+    return _regroup if redirect else None
+
+def _library(_target, ctx):
+    # A library always installs outputs, including on its data edges.
+    attrs = ctx.rule.attr
+    shared = _shared_scripts(attrs.data, attrs.srcs)
+    return describe.node(
+        add = _extra_outputs(attrs.srcs + attrs.deps) + _extra_outputs(attrs.data, data = True),
+        merge_from = [
+            describe.merge_from("srcs", fallback = _default_runfiles, regroup = shared),
+            describe.merge_from("deps", fallback = _default_runfiles),
+            describe.merge_from("data", fallback = _data_runfiles, on_described = _described_data, regroup = shared),
+        ],
+    )
+
+def _script_input(ctx, dep):
+    # A script can be a generated output outside its generator's runfiles.
+    # Materialize it on the edge so it keeps that generator as contributor
+    # when two nested launchers use the same script.
+    if not _output_delta(dep, data = False):
+        return "forward"
+    info = dep[DefaultInfo]
+    return describe.entry(
+        name = dep.label,
+        content = describe.union(ctx, [info.files, info.default_runfiles or ctx.runfiles()]),
+    )
+
+def _executable(target, ctx):
+    return _executable_node(target, ctx, include_outputs = True)
+
+def _executable_runtime_only(target, ctx):
+    return _executable_node(target, ctx, include_outputs = False)
+
+def _executable_node(target, ctx, include_outputs):
+    # DefaultInfo.files contains the script, entrypoint and (on Windows) exe.
+    # Shell toolchain files are action inputs and are never installed separately.
+    # Take the script from srcs, once. A library may also expose it through
+    # deps or data, by file label or by the rule that generated it.
+    sources = {src.label: True for src in ctx.rule.attr.srcs if src[DefaultInfo].files}
+    outputs = []
+    generated = None
+    for f in target[DefaultInfo].files.to_list():
+        if f.owner == ctx.label:
+            outputs.append(f)
+        else:
+            sources[f.owner] = True
+            generated = _generated_path(f)
+
+    shared = _shared_scripts(ctx.rule.attr.data)
+
+    def _group(label):
+        if label in sources:
+            return ctx.label
+        if _is_generated_label(label, generated):
+            return ctx.label
+        return label
+
+    def _protect_script(partial, owner):
+        # A foreign rule may name its script group independently of the
+        # generating target. Keep its contribution with the launcher too.
+        if _group(partial.contributor) == owner or _group(partial.name) == owner:
+            return {"name": owner}
+        return shared(partial, owner) if shared else None
+
+    extra = _extra_outputs(ctx.rule.attr.data, data = True, group = _group) if include_outputs else []
+    edges = [
+        describe.merge_from("srcs", fallback = "synthesize", on_described = _script_input, regroup = _protect_script),
+        describe.merge_from("deps", fallback = _default_runfiles, regroup = _protect_script),
+        describe.merge_from("data", fallback = _data_runfiles, on_described = _described_data, regroup = _protect_script),
+    ]
+    if ctx.rule.attr.use_bash_launcher:
+        edges.append(describe.merge_from("_runfiles_dep", fallback = "synthesize"))
+
+    return describe.node(
+        add = [describe.entry(
+            name = ctx.label,
+            content = depset(outputs),
+            rank = describe.RANK_EXECUTABLE,
+            do_not_merge = True,
+        )] + extra,
+        merge_from = edges,
+        executable_group = ctx.label,
+    )
+
+sh_library_describer = describe.make_describer_rule(describe = _library)
+sh_executable_describer = describe.make_describer_rule(describe = _executable)
+sh_executable_runtime_only_describer = describe.make_describer_rule(describe = _executable_runtime_only)
