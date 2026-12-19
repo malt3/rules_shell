@@ -1,3 +1,4 @@
+load("@rules_runfiles_group//runfiles_group:runfiles_group_analysis_test.bzl", "runfiles_group_analysis_test")
 load("@rules_shellcheck//:def.bzl", "shellcheck_test")
 load("//shell:sh_binary.bzl", "sh_binary")
 load("//shell:sh_test.bzl", "sh_test")
@@ -157,4 +158,16 @@ shellcheck_test(
         "@platforms//os:windows": ["@platforms//:incompatible"],
         "//conditions:default": [],
     }),
+)
+
+# The bash suite uses both root symlink locations. The POSIX suite reaches
+# the same library through deps and data.
+runfiles_group_analysis_test(
+    name = "suite_groups_test",
+    binaries = [
+        ":runfiles_bash_test",
+        ":runfiles_sh_test",
+    ],
+    overlapping_group_behavior = "error",
+    require_describer = True,
 )

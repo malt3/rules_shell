@@ -18,10 +18,13 @@ visibility("public")
 
 ShInfo = provider(
     doc = "A provider for shell library rules.",
-    fields = {},
+    fields = {"_shell_runfiles_owner": "Label of the shell rule that installs all outputs in default and data runfiles."},
 )
 
 ShBinaryInfo = provider(
     doc = "A provider for shell binary rules.",
-    fields = {},
+    fields = {
+        "_shell_runfiles_owner": "Label of the shell rule that installs all outputs in default and data runfiles.",
+        "_shell_script_alias": "Input label of a script supplied through a wrapper without additional runfiles.",
+    },
 )
