@@ -19,9 +19,6 @@ load(":providers.bzl", "ShInfo")
 # For doc generation only.
 visibility("public")
 
-# A memory optimization for an empty provider
-_SHARED_PROVIDER = ShInfo()
-
 def _sh_library_impl(ctx):
     transitive_files = []
     for target in ctx.attr.srcs:
@@ -46,7 +43,7 @@ def _sh_library_impl(ctx):
             runfiles = runfiles,
         ),
         instrumented_files_info,
-        _SHARED_PROVIDER,
+        ShInfo(_shell_runfiles_owner = ctx.label),
     ]
 
 sh_library = rule(
@@ -91,6 +88,8 @@ sh_library(
 </pre>
 """,
     attrs = {
+        "_aspect_rule_hints": attr.label_list(default = ["//shell/private/runfiles_groups:library"]),
+        "_runfiles_group_attrs": attr.string_list(default = ["srcs", "deps", "data"]),
         "data": attr.label_list(
             allow_files = True,
             flags = ["SKIP_CONSTRAINTS_OVERRIDE"],
